@@ -33,6 +33,124 @@ load_dotenv()
 # Your code: add imports, constants and helper functions here.
 # =============================================================================
 
+from bs4 import BeautifulSoup, NavigableString
+from rank_bm25 import BM25Okapi
+
+LEGAL_SUFFIXES = {"inc", "corp", "corporation", "ltd", "limited", "plc", "llc", "co"}
+# 语料库实际覆盖的年份：2023 年数字出现在 2024 年报的上年列，2026 数字出现在电话会指引/研报预测里
+ALLOWED_YEARS = {2023, 2024, 2025, 2026}
+
+# 语料库中出现过的公司：归一化名 -> 展示名，由 chunk_document 在分块时登记
+_KNOWN_COMPANIES: dict[str, str] = {}
+
+# 查询里需要剔除的疑问词、样板词（指标名词如 inventories/employees/revenue 保留，用于重叠匹配）
+_QUERY_STOP = {
+    "what", "was", "were", "how", "much", "many", "did", "do", "does", "is", "are", "which",
+    "who", "whom", "whose", "the", "a", "an", "and", "or", "of", "in", "on", "at", "to",
+    "for", "with", "by", "from", "into", "its", "his", "her", "their", "held", "hold",
+    "holding", "report", "reported", "reporting", "generate", "generated", "generating",
+    "company", "companies", "city", "headquartered", "headquarters", "end", "year", "fiscal",
+    "quarter", "fourth", "q4", "usd", "millions", "million", "percent", "about", "value",
+    "single", "more", "higher", "than", "programme", "program", "share", "shares", "set",
+    "give", "gives", "name", "financial", "statements", "review", "call", "earnings",
+    "conference", "management", "guide", "guided", "guidance", "expense", "expenses", "firm",
+    "audit", "audited", "auditor", "officer", "chief", "executive", "director", "board",
+    "officers", "independent", "research", "broker", "rating", "target", "price",
+    "repurchase", "had", "announce", "announced", "large", "forecast", "meridian", "equity",
+    "capital", "securities", "buyfin", "kowloon", "peak", "harbourline", "spend", "spent",
+    "purchases", "december", "march", "february", "january", "april", "may", "june", "july",
+    "august", "september", "october", "november", "month", "net", "total", "short", "long",
+    "term", "function", "northgate", "halcyon", "kestrel", "brightwater", "orchid",
+    "sablewood", "lumen", "corvane", "bay", "freight", "semiconductor", "software", "energy",
+    "hotels", "foods", "retail", "pharma", "payments", "robotics", "systems", "air", "cargo",
+    "microdevices", "mining", "resorts", "robotic",
+}
+
+# 角色/地区/样板词等不应被当成公司名的词
+_ROLE_OR_REGION_WORDS = {
+    "chief", "executive", "financial", "operating", "technology", "officer", "audit",
+    "independent", "non", "director", "chair", "board", "head", "investor", "relations",
+    "analyst", "general", "counsel", "review", "equity", "securities", "capital", "buy",
+    "hold", "reduce", "target", "price", "share", "year", "december", "march", "february",
+    "january", "april", "may", "june", "july", "august", "september", "october",
+    "november", "fy", "q4", "europe", "middle", "east", "africa", "americas", "asia",
+    "pacific", "north", "south", "america", "the", "and", "what", "which", "how", "who",
+    "on", "in", "usd", "company", "companies", "which", "on", "its", "for", "from",
+}
+
+_BROKER_SUFFIX = ("capital", "securities", "research", "partners", "advisors", "bank", "group")
+
+# 指标同义词：查询词 -> 语料表里可能出现的写法，用于词干级匹配
+_SYNONYMS = {
+    "employee": ["employees", "employee", "headcount", "people", "staff"],
+    "employees": ["employees", "employee", "headcount", "people", "staff"],
+    "borrowing": ["borrowings", "borrowing", "debt"],
+    "borrowings": ["borrowings", "borrowing", "debt"],
+    "receivable": ["receivables", "receivable"],
+    "receivables": ["receivables", "receivable"],
+    "inventory": ["inventory", "inventories"],
+    "inventories": ["inventory", "inventories"],
+}
+
+
+def _stem(word: str) -> str:
+    """轻量词干：去掉常见复数后缀，便于单复数匹配。"""
+    w = word.lower()
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith("es") and len(w) > 4:
+        return w[:-2]
+    if w.endswith("s") and not w.endswith("ss") and len(w) > 3:
+        return w[:-1]
+    return w
+
+
+def _has_word(text: str, word: str) -> bool:
+    """整词匹配，避免 operating 命中 rating 这类子串误判。"""
+    return re.search(r"\b" + re.escape(word) + r"\b", text) is not None
+
+
+def _normalize_name(name: Any) -> str:
+    """公司名归一化：小写、去标点、去法律后缀，用于比较。"""
+    text = unicodedata.normalize("NFKC", str(name or "")).lower().replace("_", " ")
+    words = re.sub(r"[^a-z0-9]+", " ", text).split()
+    return " ".join(w for w in words if w not in LEGAL_SUFFIXES)
+
+
+def _tokenize(text: Any) -> list[str]:
+    """小写、按非字母数字切分的词法 token。"""
+    text = unicodedata.normalize("NFKC", str(text or "")).lower()
+    return re.findall(r"[a-z0-9]+", text)
+
+
+def _clean_company_name(h1_text: str) -> str:
+    """去掉 h1 末尾的交易所/代码括号，如 'Kestrel Semiconductor Ltd. (KSTL)'。"""
+    s = re.sub(r"\s*\([^)]*\)\s*$", "", h1_text.strip())
+    return s.strip()
+
+
+def _detect_doc_type(soup: BeautifulSoup) -> str:
+    head = " ".join(h.get_text(" ", strip=True).lower() for h in soup.find_all(["h1", "h2"]))
+    if soup.select_one(".broker") or "results review" in head:
+        return "research_report"
+    if "earnings conference call" in head or "earnings call" in head:
+        return "earnings_call"
+    return "annual_report"
+
+
+def _detect_fiscal_year(soup: BeautifulSoup, doc_type: str) -> int:
+    if doc_type in ("earnings_call", "research_report"):
+        return 2025
+    text = soup.get_text(" ", strip=True)
+    m = re.search(r"Annual Report\s+(20\d{2})", text)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"fiscal year ended 31 December\s+(20\d{2})", text)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"\b(20\d{2})\b", text)
+    return int(m.group(1)) if m else 2025
+
 
 def table_to_text(table_html: str) -> str:
     """Task 1.1: turn one HTML <table> into text that keeps every value with its row and its column.
@@ -42,8 +160,43 @@ def table_to_text(table_html: str) -> str:
     every cell unchanged, and include the caption (it holds the unit) in the output. Do not call the
     LLM here.
     """
-    ### YOUR CODE HERE
-    return ""
+    soup = BeautifulSoup(table_html, "lxml")
+    table = soup.find("table") or soup
+    lines: list[str] = []
+
+    caption = table.find("caption")
+    if caption and caption.get_text(strip=True):
+        lines.append(caption.get_text(" ", strip=True))
+
+    headers: list[str] = []
+    thead = table.find("thead")
+    if thead:
+        head_tr = thead.find("tr")
+        if head_tr:
+            headers = [th.get_text(" ", strip=True) for th in head_tr.find_all(["th", "td"])]
+
+    tbody = table.find("tbody")
+    rows = tbody.find_all("tr") if tbody else [
+        tr for tr in table.find_all("tr") if tr.find_parent("thead") is None]
+    for tr in rows:
+        cells = tr.find_all(["th", "td"])
+        if not cells:
+            continue
+        texts = [c.get_text(" ", strip=True) for c in cells]
+        # 分组小标题行（如 Assets / Current assets）整行跨列，单独输出一行
+        if tr.get("class") and "section" in tr.get("class") and len(texts) == 1:
+            lines.append(texts[0])
+            continue
+        label = texts[0]
+        vals = texts[1:]
+        parts = [label]
+        for i, value in enumerate(vals):
+            col = headers[i + 1] if i + 1 < len(headers) else ""
+            parts.append(f"{col}: {value}" if col else value)
+        line = " | ".join(parts)
+        lines.append(line[:MAX_LINE_CHARS])
+
+    return "\n".join(lines)
 
 
 def chunk_document(file_name: str, html: str) -> list[Document]:
@@ -52,8 +205,86 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     Every chunk needs the metadata "source" (= file_name), "company", "fiscal_year" (an int) and
     "doc_type" (one of DOC_TYPES). Do not call the LLM here.
     """
-    ### YOUR CODE HERE
-    return []
+    soup = BeautifulSoup(html, "lxml")
+    h1 = soup.find("h1")
+    company = _clean_company_name(h1.get_text(" ", strip=True)) if h1 else file_name
+    doc_type = _detect_doc_type(soup)
+    fiscal_year = _detect_fiscal_year(soup, doc_type)
+    _KNOWN_COMPANIES[_normalize_name(company)] = company
+
+    meta = {
+        "source": file_name,
+        "company": company,
+        "fiscal_year": fiscal_year,
+        "doc_type": doc_type,
+    }
+
+    blocks: list[tuple[str, str]] = []
+    body = soup.body or soup
+
+    def walk(el: Any) -> None:
+        for child in el.children:
+            if isinstance(child, NavigableString):
+                continue
+            if child.name in ("nav", "style", "script", "footer"):
+                continue
+            if child.name in ("h1", "h2", "h3"):
+                blocks.append((child.get_text(" ", strip=True), child.get_text(" ", strip=True)))
+            elif child.name == "table":
+                blocks.append(("__table__", table_to_text(str(child))))
+            elif child.name in ("p", "li"):
+                text = child.get_text(" ", strip=True)
+                if text:
+                    blocks.append(("", text))
+            elif child.name in ("ul", "ol"):
+                for li in child.find_all("li"):
+                    text = li.get_text(" ", strip=True)
+                    if text:
+                        blocks.append(("", "• " + text))
+            else:
+                walk(child)
+
+    walk(body)
+
+    chunks: list[Document] = []
+    cur_lines: list[str] = []
+    cur_len = 0
+
+    def flush() -> None:
+        nonlocal cur_lines, cur_len
+        if cur_lines:
+            chunks.append(Document(page_content="\n".join(cur_lines), metadata=dict(meta)))
+        cur_lines, cur_len = [], 0
+
+    cur_section = ""
+    for section, text in blocks:
+        eff_section = section if section != "__table__" else cur_section
+        # 章节标题变化时另起一块，避免封面/信函等长段落把不同主题混在一起
+        if cur_lines and eff_section and eff_section != cur_section:
+            flush()
+        cur_section = eff_section
+        if section == "__table__" and cur_lines:
+            flush()
+        for line in text.splitlines() or [text]:
+            if not line.strip():
+                continue
+            if len(line) > MAX_CHUNK_CHARS:
+                for i in range(0, len(line), MAX_CHUNK_CHARS):
+                    piece = line[i:i + MAX_CHUNK_CHARS]
+                    add = len(piece) + (1 if cur_lines else 0)
+                    if cur_lines and cur_len + add > MAX_CHUNK_CHARS:
+                        flush()
+                    cur_lines.append(piece)
+                    cur_len += len(piece) + (1 if cur_lines else 0)
+                continue
+            add = len(line) + (1 if cur_lines else 0)
+            if cur_lines and cur_len + add > MAX_CHUNK_CHARS:
+                flush()
+            cur_lines.append(line)
+            cur_len += add
+
+    flush()
+    return chunks
 
 
 def parse_query(question: str) -> dict:
@@ -61,8 +292,58 @@ def parse_query(question: str) -> dict:
 
     The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
     """
-    ### YOUR CODE HERE
-    return {}
+    q = question
+    ql = q.lower()
+    companies: list[str] = []
+    leftover = q
+
+    # 1) 已知公司最长优先匹配，匹配后从残留文本中挖掉
+    for key, disp in sorted(_KNOWN_COMPANIES.items(), key=lambda kv: -len(kv[0])):
+        pat = re.compile(r"\b" + r"\s+".join(re.escape(w) for w in key.split()) + r"\b", re.I)
+        if pat.search(leftover):
+            companies.append(disp)
+            leftover = pat.sub(" ", leftover)
+
+    def add_candidate(cand: str) -> None:
+        words = cand.split()
+        if not words:
+            return
+        if all(w.lower() in _ROLE_OR_REGION_WORDS for w in words):
+            return
+        if cand.lower().endswith(_BROKER_SUFFIX):
+            return
+        if _normalize_name(cand) in _KNOWN_COMPANIES:
+            return
+        # 紧跟 segment/region 的是分部或地区名，不是公司
+        if re.search(re.escape(cand) + r"\s+(segment|region|regions)\b", q, re.I):
+            return
+        if cand not in companies:
+            companies.append(cand)
+
+    # 2) 残留文本里提取大写开头的名称短语，作为语料库外的公司名（角色/地区/券商词已过滤）
+    for cand in re.findall(r"\b[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,3}\b", leftover):
+        add_candidate(cand)
+
+    # 年份：FY2026 / 31 December 2024 / fiscal 2024 / 裸四位年份
+    year: int | None = None
+    m = re.search(r"FY\s?(20\d{2})", q, re.I)
+    if not m:
+        m = re.search(r"(?:31 December|fiscal year ended|fiscal)\s?(20\d{2})", q, re.I)
+    if not m:
+        m = re.search(r"\b(20\d{2})\b", q)
+    if m:
+        year = int(m.group(1))
+
+    # 文档类型（整词触发，避免 operating 命中 rating 之类的子串误判）
+    if "earnings call" in ql or "earnings conference call" in ql:
+        doc_type = "earnings_call"
+    elif (_has_word(ql, "rating") or _has_word(ql, "forecast") or _has_word(ql, "estimate")
+          or "results review" in ql or "target price" in ql or "12-month" in ql):
+        doc_type = "research_report"
+    else:
+        doc_type = "annual_report"
+
+    return {"companies": companies, "fiscal_year": year, "doc_type": doc_type}
 
 
 def build_index(chunks: list[Document]) -> Any:
@@ -70,8 +351,32 @@ def build_index(chunks: list[Document]) -> Any:
 
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
-    ### YOUR CODE HERE
-    return None
+    tokenized = [_tokenize(c.page_content) for c in chunks]
+    bm25 = BM25Okapi(tokenized)
+
+    by_company: dict[str, list[int]] = {}
+    by_type: dict[str, list[int]] = {}
+    inverted: dict[str, set[int]] = {}
+    stem_inverted: dict[str, set[int]] = {}
+    df: dict[str, int] = {}
+    for i, c in enumerate(chunks):
+        by_company.setdefault(_normalize_name(c.metadata.get("company")), []).append(i)
+        by_type.setdefault(c.metadata.get("doc_type"), []).append(i)
+        for tok in set(tokenized[i]):
+            inverted.setdefault(tok, set()).add(i)
+            stem_inverted.setdefault(_stem(tok), set()).add(i)
+            df[tok] = df.get(tok, 0) + 1
+
+    return {
+        "chunks": chunks,
+        "bm25": bm25,
+        "tokenized": tokenized,
+        "by_company": by_company,
+        "by_type": by_type,
+        "inverted": inverted,
+        "stem_inverted": stem_inverted,
+        "df": df,
+    }
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -79,8 +384,92 @@ def retrieve(index: Any, question: str) -> list[Document]:
 
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
-    ### YOUR CODE HERE
-    return []
+    parsed = parse_query(question)
+    companies = parsed["companies"]
+    year = parsed["fiscal_year"]
+    doc_type = parsed["doc_type"]
+    chunks: list[Document] = index["chunks"]
+
+    known = [c for c in companies if _normalize_name(c) in index["by_company"]]
+    # 语料库中没有这家公司 -> 弃权
+    if not known:
+        return []
+    # 问题年份不在语料覆盖范围（如 FY2021/FY2022）-> 弃权
+    if year is not None and year not in ALLOWED_YEARS:
+        return []
+
+    cand = sorted(set(i for c in known for i in index["by_company"].get(_normalize_name(c), [])))
+    type_pool = [i for i in cand if chunks[i].metadata.get("doc_type") == doc_type]
+    pool = type_pool if len(type_pool) >= 2 else cand
+
+    query_tokens = _tokenize(question)
+    bm25_scores = index["bm25"].get_scores(query_tokens)
+
+    company_stems: set[str] = set()
+    for c in known:
+        company_stems.update(_stem(t) for t in _tokenize(c))
+
+    content_terms = []
+    for t in query_tokens:
+        if len(t) < 2 or t.isdigit() or re.fullmatch(r"fy\d+", t):
+            continue
+        if _stem(t) in company_stems or t in _QUERY_STOP:
+            continue
+        content_terms.append(t)
+    # 强实义词：长度足够、能代表所查指标的名词，用于弃权判断和重叠加分
+    strong_terms = [t for t in content_terms if len(t) >= 4]
+
+    company_chunk_set = set(cand)
+
+    def _term_stems(t: str) -> set[str]:
+        return {_stem(t)} | {_stem(s) for s in _SYNONYMS.get(t, [])}
+
+    def _in_company(t: str) -> bool:
+        return any(st in index["stem_inverted"] and index["stem_inverted"][st] & company_chunk_set
+                   for st in _term_stems(t))
+
+    # 弃权：语料库全局都没出现的词（确属未披露指标），目标公司文档里也没有
+    for t in content_terms:
+        if index["df"].get(t, 0) == 0 and not _in_company(t):
+            return []
+    # 强实义词在公司范围内完全没有命中，说明要找的指标没披露
+    if strong_terms and not any(_in_company(t) for t in strong_terms):
+        return []
+
+    def score(i: int) -> float:
+        s = 0.05 * float(bm25_scores[i])
+        text_stems = {_stem(t) for t in index["tokenized"][i]}
+        strong_overlap = sum(1 for t in strong_terms if _term_stems(t) & text_stems)
+        weak_overlap = sum(1 for t in content_terms if t not in strong_terms and _term_stems(t) & text_stems)
+        s += 2.5 * strong_overlap + 0.3 * weak_overlap
+        if "|" in chunks[i].page_content:
+            s += 0.5
+        meta_year = chunks[i].metadata.get("fiscal_year")
+        if year is not None and doc_type == "annual_report":
+            if meta_year == year:
+                s += 1.5
+            elif meta_year == year + 1:
+                s += 0.8  # 上年数字出现在次年报告的上年列
+            elif meta_year == year - 1:
+                s -= 0.3
+        return s
+
+    if len(known) >= 2:
+        per_company: dict[str, list[int]] = {}
+        for c in known:
+            ck = _normalize_name(c)
+            idxs = [i for i in pool if _normalize_name(chunks[i].metadata.get("company")) == ck]
+            idxs.sort(key=lambda i: -score(i))
+            per_company[c] = idxs
+        selected: list[int] = []
+        for round_no in range(3):
+            for c in known:
+                if len(selected) < MAX_RETRIEVED and round_no < len(per_company[c]):
+                    selected.append(per_company[c][round_no])
+    else:
+        selected = sorted(pool, key=lambda i: -score(i))[:MAX_RETRIEVED]
+
+    return [chunks[i] for i in selected]
 
 
 # =============================================================================
@@ -200,7 +589,7 @@ def generate(question: str, chunks: list[Document]) -> str:
 
 def load_corpus(folder: str | Path) -> dict[str, str]:
     """{file name: raw HTML} for every .html file in the folder."""
-    return {p.name: p.read_text(encoding="utf-8") for p in sorted(Path(folder).glob("*.html"))}
+    return {p.name: p.read_text(encoding="utf-") for p in sorted(Path(folder).glob("*.html"))}
 
 
 def load_json(path: str | Path) -> Any:
@@ -217,7 +606,7 @@ def load_json(path: str | Path) -> Any:
 # One number: optional minus sign, optional thousands separators, optional decimals.
 NUMBER_RE = re.compile(r"(?<![\d.,])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 TITLES = {"mr", "mrs", "ms", "dr", "prof", "professor", "sir"}
-LEGAL_SUFFIXES = {"inc", "corp", "corporation", "ltd", "limited", "plc", "llc", "co"}
+LEGAL_SUFFIXES_GRADER = {"inc", "corp", "corporation", "ltd", "limited", "plc", "llc", "co"}
 
 
 def parse_number(text: str) -> float | None:
@@ -237,7 +626,7 @@ def normalize(text: str) -> str:
 
 def company_key(name: Any) -> str:
     """A company name without case, punctuation or legal suffix: 'Northgate Robotics Inc.' -> 'northgate robotics'."""
-    return " ".join(w for w in normalize(name).split() if w not in LEGAL_SUFFIXES)
+    return " ".join(w for w in normalize(name).split() if w not in LEGAL_SUFFIXES_GRADER)
 
 
 def squash(text: Any) -> str:

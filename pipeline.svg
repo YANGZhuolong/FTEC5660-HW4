@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="420" viewBox="0 0 1120 420" font-family="Segoe UI, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#37474f"/>
+    </marker>
+  </defs>
+
+  <!-- 文档侧 -->
+  <rect x="30" y="50" width="170" height="70" rx="10" fill="#e3f2fd" stroke="#1565c0" stroke-width="1.5"/>
+  <text x="115" y="80" text-anchor="middle" font-size="14" font-weight="600">40 份 HTML 文档</text>
+  <text x="115" y="102" text-anchor="middle" font-size="12" fill="#455a64">年报 / 电话会 / 研报</text>
+
+  <rect x="260" y="30" width="220" height="110" rx="10" fill="#e8f5e9" stroke="#2e7d32" stroke-width="1.5"/>
+  <text x="370" y="58" text-anchor="middle" font-size="14" font-weight="600">chunk_document</text>
+  <text x="370" y="82" text-anchor="middle" font-size="12">table_to_text 保留行/列标签</text>
+  <text x="370" y="102" text-anchor="middle" font-size="12">按 DOM 章节切块 ≤1500 字符</text>
+  <text x="370" y="122" text-anchor="middle" font-size="12">metadata: source/company/year/type</text>
+
+  <rect x="540" y="50" width="200" height="70" rx="10" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="1.5"/>
+  <text x="640" y="80" text-anchor="middle" font-size="14" font-weight="600">build_index</text>
+  <text x="640" y="102" text-anchor="middle" font-size="12">BM25 + 词干倒排表</text>
+
+  <!-- 查询侧 -->
+  <rect x="30" y="220" width="170" height="70" rx="10" fill="#fff3e0" stroke="#e65100" stroke-width="1.5"/>
+  <text x="115" y="250" text-anchor="middle" font-size="14" font-weight="600">分析师问题</text>
+  <text x="115" y="272" text-anchor="middle" font-size="12">公司 / 年份 / 文档类型</text>
+
+  <rect x="260" y="220" width="220" height="70" rx="10" fill="#fff3e0" stroke="#e65100" stroke-width="1.5"/>
+  <text x="370" y="250" text-anchor="middle" font-size="14" font-weight="600">parse_query</text>
+  <text x="370" y="272" text-anchor="middle" font-size="12">companies / fiscal_year / doc_type</text>
+
+  <!-- 检索侧 -->
+  <rect x="540" y="190" width="250" height="130" rx="10" fill="#eceff1" stroke="#37474f" stroke-width="1.5"/>
+  <text x="665" y="216" text-anchor="middle" font-size="14" font-weight="600">retrieve</text>
+  <text x="665" y="240" text-anchor="middle" font-size="12">元数据过滤（公司/类型/年份）</text>
+  <text x="665" y="260" text-anchor="middle" font-size="12">词干 + 同义词重叠加分</text>
+  <text x="665" y="280" text-anchor="middle" font-size="12">比较题按公司轮流取块</text>
+  <text x="665" y="300" text-anchor="middle" font-size="12">不可回答 → 返回 []</text>
+
+  <rect x="870" y="190" width="210" height="55" rx="10" fill="#e0f2f1" stroke="#00695c" stroke-width="1.5"/>
+  <text x="975" y="214" text-anchor="middle" font-size="13" font-weight="600">≤5 个相关块</text>
+  <text x="975" y="234" text-anchor="middle" font-size="12">或 [] 弃权</text>
+
+  <rect x="870" y="265" width="210" height="55" rx="10" fill="#e0f2f1" stroke="#00695c" stroke-width="1.5"/>
+  <text x="975" y="289" text-anchor="middle" font-size="13" font-weight="600">固定生成器</text>
+  <text x="975" y="309" text-anchor="middle" font-size="12">答案 / NOT_FOUND</text>
+
+  <!-- 箭头 -->
+  <line x1="200" y1="85" x2="255" y2="85" stroke="#37474f" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="480" y1="85" x2="535" y2="85" stroke="#37474f" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="200" y1="255" x2="255" y2="255" stroke="#37474f" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="740" y1="85" x2="760" y2="185" stroke="#37474f" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="480" y1="255" x2="535" y2="255" stroke="#37474f" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="790" y1="220" x2="865" y2="217" stroke="#37474f" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="975" y1="245" x2="975" y2="260" stroke="#37474f" stroke-width="1.5" marker-end="url(#arrow)"/>
+</svg>
